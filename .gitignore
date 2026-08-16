@@ -1,0 +1,7 @@
+# Environment & secrets
+env.sh
+pi-env.sh
+.pi-env.sh
+*.env
+.env
+*.local.sh

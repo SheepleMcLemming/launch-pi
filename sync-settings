@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+#
+# sync-settings: Sync default configuration templates (settings.json, AGENTS.md, pi-env.example.sh)
+# into Pi's global configuration and environment paths if they do not already exist.
+#
+
+set -euo pipefail
+
+log() {
+  printf '==> %s\n' "$*"
+}
+
+sync_file() {
+  local label="$1"
+  local source_file="$2"
+  local target_file="$3"
+  local target_dir
+  target_dir="$(dirname "$target_file")"
+
+  log "Checking ${label}"
+  log "  Search path: ${target_file}"
+  log "  Template:    ${source_file}"
+
+  if [[ ! -f "$target_file" ]]; then
+    mkdir -p "$target_dir"
+    if [[ -f "$source_file" ]]; then
+      cp "$source_file" "$target_file"
+      log "  Status:      [COPIED] Created ${target_file} from template"
+    else
+      log "  Status:      [WARNING] Template not found at ${source_file}"
+    fi
+  else
+    log "  Status:      [SKIPPED] Existing file found at ${target_file}"
+  fi
+}
+
+main() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+  log "Syncing Pi global configuration & environment files"
+
+  # 1. Global settings.json
+  sync_file \
+    "Pi global settings (settings.json)" \
+    "${script_dir}/settings.json" \
+    "${HOME}/.pi/agent/settings.json"
+
+  # 2. Global AGENTS.md
+  sync_file \
+    "Pi global instructions (AGENTS.md)" \
+    "${script_dir}/AGENTS.md" \
+    "${HOME}/.pi/agent/AGENTS.md"
+
+  # 3. Environment file (.pi-env.sh)
+  sync_file \
+    "Pi environment secrets (~/.pi-env.sh)" \
+    "${script_dir}/pi-env.example.sh" \
+    "${HOME}/.pi-env.sh"
+
+  log "Sync complete."
+}
+
+main "$@"

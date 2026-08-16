@@ -1,0 +1,14 @@
+{
+  "defaultProvider": "deepinfra",
+  "defaultModel": "deepseek-ai/DeepSeek-V4-Flash-0731",
+  "defaultThinkingLevel": "medium",
+  "enabledModels": [
+    "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731",
+    "google/gemini-flash-latest"
+  ],
+  "packages": [
+    "npm:pi-web-access",
+    "npm:@piotr-oles/pi-reflag",
+    "npm:pi-deepinfra"
+  ]
+}

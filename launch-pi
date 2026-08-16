@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+#
+# launch-pi: Launch Pi coding agent inside a secure bubblewrap (bwrap) sandbox.
+#
+# Sandboxing policy:
+# - Root filesystem is mounted read-only (--ro-bind / /)
+# - /proc, /dev, /tmp are isolated/mounted
+# - Network access is enabled (--share-net)
+# - Write & Exec access is granted to:
+#     * Specified project directory
+#     * Dedicated ~/.cache/uv directory (for uv/python package caches)
+#     * Dedicated ephemeral runtime storage for ~/.pi sessions/state
+# - Environment variables are sourced from ~/.pi-env.sh (or overridden via -e/--env-file)
+#
+
+set -euo pipefail
+
+DEFAULT_ENV_FILE="${HOME}/.pi-env.sh"
+ENV_FILE="${DEFAULT_ENV_FILE}"
+PROJECT_PATH=""
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: launch-pi [OPTIONS] <project_path> [extra pi arguments...]
+
+Arguments:
+  <project_path>            Path to the project directory for the Pi session (read/write access)
+  [extra pi arguments...]   Any options or flags to pass to pi (e.g. --model, -p, etc.)
+
+Options:
+  -e, --env-file <path>     Path to the env file containing API keys (default: ~/.pi-env.sh)
+  -h, --help                Show this help message and exit
+
+Examples:
+  launch-pi /home/ubuntu/my-project
+  launch-pi -e ./custom-env.sh .
+  launch-pi . --model deepseek-ai/DeepSeek-V4-Flash-0731
+EOF
+}
+
+# Parse options
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -e|--env-file)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --env-file requires a file path argument" >&2
+        exit 1
+      fi
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      if [[ -z "$PROJECT_PATH" ]]; then
+        # Check if first non-option is a flag or directory
+        if [[ "$1" == -* ]]; then
+          echo "Error: Unknown option or missing <project_path>: $1" >&2
+          usage >&2
+          exit 1
+        fi
+        PROJECT_PATH="$1"
+        shift
+      else
+        # Any remaining arguments after project_path are forwarded directly to pi
+        EXTRA_ARGS+=("$1")
+        shift
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "$PROJECT_PATH" ]]; then
+  echo "Error: Missing required <project_path> argument" >&2
+  usage >&2
+  exit 1
+fi
+
+# Ensure bwrap exists
+if ! command -v bwrap >/dev/null 2>&1; then
+  echo "Error: bubblewrap ('bwrap') command not found. Please install bubblewrap first." >&2
+  exit 1
+fi
+
+# Resolve absolute path for project directory
+if [[ ! -d "$PROJECT_PATH" ]]; then
+  echo "Error: Project directory '$PROJECT_PATH' does not exist." >&2
+  exit 1
+fi
+ABS_PROJECT_PATH="$(cd "$PROJECT_PATH" && pwd -P)"
+
+# Source env file if it exists
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+elif [[ "$ENV_FILE" != "$DEFAULT_ENV_FILE" ]]; then
+  echo "Error: Specified env file '$ENV_FILE' not found." >&2
+  exit 1
+else
+  echo "Notice: Default env file '$ENV_FILE' not found. Launching with current environment." >&2
+fi
+
+# Ensure Node and FNM are on PATH inside environment if installed
+if [[ -d "${HOME}/.local/share/fnm" ]]; then
+  export PATH="${HOME}/.local/share/fnm:${PATH}"
+fi
+if command -v fnm >/dev/null 2>&1; then
+  # shellcheck disable=SC1091
+  eval "$(fnm env --shell bash)"
+fi
+if [[ -d "${HOME}/.local/bin" ]]; then
+  export PATH="${HOME}/.local/bin:${PATH}"
+fi
+
+# Ensure uv cache directory exists on host for binding
+UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
+mkdir -p "$UV_CACHE_DIR"
+
+# Ensure host ~/.pi directories exist on host so bwrap can mount them
+HOST_PI_DIR="${HOME}/.pi"
+mkdir -p "$HOST_PI_DIR/agent/sessions"
+mkdir -p "$HOST_PI_DIR/tmp"
+
+# Build list of environment variables to pass into bwrap
+# We capture standard shell environment variables + all API keys and PI configs
+BWRAP_ENV_ARGS=()
+PASS_VARS=(
+  "PATH"
+  "TERM"
+  "COLORTERM"
+  "USER"
+  "LOGNAME"
+  "HOME"
+  "LANG"
+  "LC_ALL"
+  "SHELL"
+  "GITHUB_TOKEN"
+  "GH_TOKEN"
+  "DEEPINFRA_API_KEY"
+  "GEMINI_API_KEY"
+  "EXA_API_KEY"
+  "ANTHROPIC_API_KEY"
+  "OPENAI_API_KEY"
+  "OPENROUTER_API_KEY"
+  "MISTRAL_API_KEY"
+  "GROQ_API_KEY"
+  "CEREBRAS_API_KEY"
+  "XAI_API_KEY"
+  "TOGETHER_API_KEY"
+  "FIREWORKS_API_KEY"
+  "BASETEN_API_KEY"
+  "KIMI_API_KEY"
+  "MINIMAX_API_KEY"
+  "BRAVE_API_KEY"
+  "TAVILY_API_KEY"
+  "PERPLEXITY_API_KEY"
+  "CLOUDFLARE_API_KEY"
+)
+
+# Also capture any dynamically exported *_API_KEY and PI_* variables
+while IFS='=' read -r var_name _; do
+  if [[ "$var_name" =~ ^(PI_.*|[A-Z0-9_]+_API_KEY)$ ]]; then
+    if [[ ! " ${PASS_VARS[*]} " =~ " ${var_name} " ]]; then
+      PASS_VARS+=("$var_name")
+    fi
+  fi
+done < <(env)
+
+for v in "${PASS_VARS[@]}"; do
+  if [[ -n "${!v:-}" ]]; then
+    BWRAP_ENV_ARGS+=(--setenv "$v" "${!v}")
+  fi
+done
+
+# Assemble bwrap command
+BWRAP_CMD=(
+  bwrap
+  --die-with-parent
+  --unshare-user
+  --unshare-pid
+  --unshare-ipc
+  --unshare-uts
+  --share-net
+  --ro-bind / /
+  --dev /dev
+  --proc /proc
+  --tmpfs /tmp
+  --bind "$ABS_PROJECT_PATH" "$ABS_PROJECT_PATH"
+  --bind "$UV_CACHE_DIR" "$UV_CACHE_DIR"
+)
+
+# Handle ~/.pi mounts:
+# Mount host ~/.pi as read-only base, but overlay ~/.pi/agent on a writable tmpfs
+# with copies of host packages/settings so extensions load while session state,
+# auth.json, locks, and cache can be written freely in sandbox memory.
+if [[ -d "$HOST_PI_DIR" ]]; then
+  BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR" "$HOST_PI_DIR")
+  BWRAP_CMD+=(--tmpfs "$HOST_PI_DIR/agent")
+  BWRAP_CMD+=(--tmpfs "$HOST_PI_DIR/tmp")
+  if [[ -d "$HOST_PI_DIR/agent/npm" ]]; then
+    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/npm" "$HOST_PI_DIR/agent/npm")
+  fi
+  if [[ -f "$HOST_PI_DIR/agent/settings.json" ]]; then
+    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/settings.json" "$HOST_PI_DIR/agent/settings.json")
+  fi
+  if [[ -f "$HOST_PI_DIR/agent/models.json" ]]; then
+    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/models.json" "$HOST_PI_DIR/agent/models.json")
+  fi
+  if [[ -f "$HOST_PI_DIR/agent/AGENTS.md" ]]; then
+    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/AGENTS.md" "$HOST_PI_DIR/agent/AGENTS.md")
+  fi
+  if [[ -f "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" ]]; then
+    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" "$HOST_PI_DIR/agent/APPEND_SYSTEM.md")
+  fi
+fi
+
+# Handle ~/.config/gh if present on host (allows gh auth credentials to be read)
+HOST_GH_CONFIG="${HOME}/.config/gh"
+if [[ -d "$HOST_GH_CONFIG" ]]; then
+  BWRAP_CMD+=(--ro-bind "$HOST_GH_CONFIG" "$HOST_GH_CONFIG")
+fi
+
+# Add environment variables
+BWRAP_CMD+=("${BWRAP_ENV_ARGS[@]}")
+
+# Set working directory to the project directory
+BWRAP_CMD+=(--chdir "$ABS_PROJECT_PATH")
+
+# Execute pi with extra arguments
+BWRAP_CMD+=(pi "${EXTRA_ARGS[@]}")
+
+exec "${BWRAP_CMD[@]}"
