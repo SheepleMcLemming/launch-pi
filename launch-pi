@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 #
-# launch-pi: Launch Pi coding agent inside a secure bubblewrap (bwrap) sandbox.
+# launch-pi: Launch Pi coding agent inside a secure sandbox.
+#
+# Supported platforms:
+# - Linux: Isolated Bubblewrap (bwrap) sandbox
+# - macOS: Isolated Seatbelt (sandbox-exec) sandbox
 #
 # Sandboxing policy:
-# - Root filesystem is mounted read-only (--ro-bind / /)
-# - /proc, /dev, /tmp are isolated/mounted
-# - Network access is enabled (--share-net)
+# - Root filesystem is mounted / marked read-only
+# - Network access is enabled
 # - Write & Exec access is granted to:
 #     * Specified project directory
 #     * Dedicated ~/.cache/uv directory (for uv/python package caches)
-#     * Dedicated ephemeral runtime storage for ~/.pi sessions/state
+#     * Dedicated ephemeral/runtime storage for ~/.pi sessions/state/tmp
+#     * Temporary directories (/tmp, /var/folders) and device nodes (/dev/null, /dev/tty, etc.)
+# - Global configuration files (~/.pi/agent/settings.json, AGENTS.md, models.json, APPEND_SYSTEM.md, npm)
+#   and GitHub CLI configs (~/.config/gh) are read-only protected.
 # - Environment variables are sourced from ~/.pi-env.sh (or overridden via -e/--env-file)
 #
 
@@ -39,7 +45,31 @@ Examples:
 EOF
 }
 
-# Parse options
+detect_os() {
+  case "$(uname -s)" in
+    Darwin*)
+      echo "macos"
+      ;;
+    Linux*)
+      echo "linux"
+      ;;
+    *)
+      echo "unknown"
+      ;;
+  esac
+}
+
+escape_sbpl() {
+  local str="$1"
+  str="${str//\\/\\\\}"
+  str="${str//\"/\\\"}"
+  printf '%s' "$str"
+}
+
+# ------------------------------------------------------------------------------
+# Parse Command Line Options
+# ------------------------------------------------------------------------------
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
@@ -84,18 +114,13 @@ if [[ -z "$PROJECT_PATH" ]]; then
   exit 1
 fi
 
-# Ensure bwrap exists
-if ! command -v bwrap >/dev/null 2>&1; then
-  echo "Error: bubblewrap ('bwrap') command not found. Please install bubblewrap first." >&2
-  exit 1
-fi
-
-# Resolve absolute path for project directory
+# Resolve paths for project directory
 if [[ ! -d "$PROJECT_PATH" ]]; then
   echo "Error: Project directory '$PROJECT_PATH' does not exist." >&2
   exit 1
 fi
-ABS_PROJECT_PATH="$(cd "$PROJECT_PATH" && pwd -P)"
+ABS_PROJECT_PATH="$(cd "$PROJECT_PATH" && pwd)"
+REAL_PROJECT_PATH="$(cd "$PROJECT_PATH" && pwd -P)"
 
 # Source env file if it exists
 if [[ -f "$ENV_FILE" ]]; then
@@ -106,6 +131,14 @@ elif [[ "$ENV_FILE" != "$DEFAULT_ENV_FILE" ]]; then
   exit 1
 else
   echo "Notice: Default env file '$ENV_FILE' not found. Launching with current environment." >&2
+fi
+
+# Ensure Homebrew paths are on PATH if present (macOS Apple Silicon & Intel)
+if [[ -d "/opt/homebrew/bin" ]]; then
+  export PATH="/opt/homebrew/bin:${PATH}"
+fi
+if [[ -d "/usr/local/bin" ]]; then
+  export PATH="/usr/local/bin:${PATH}"
 fi
 
 # Ensure Node and FNM are on PATH inside environment if installed
@@ -120,18 +153,27 @@ if [[ -d "${HOME}/.local/bin" ]]; then
   export PATH="${HOME}/.local/bin:${PATH}"
 fi
 
-# Ensure uv cache directory exists on host for binding
+# Ensure pi is available
+if ! command -v pi >/dev/null 2>&1; then
+  echo "Error: 'pi' command not found. Please ensure Node.js and Pi are installed." >&2
+  exit 1
+fi
+PI_BIN="$(command -v pi)"
+
+# Ensure uv cache directory exists on host for binding / writing
 UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
 mkdir -p "$UV_CACHE_DIR"
+REAL_UV_CACHE_DIR="$(cd "$UV_CACHE_DIR" && pwd -P)"
 
-# Ensure host ~/.pi directories exist on host so bwrap can mount them
+# Ensure host ~/.pi directories exist on host
 HOST_PI_DIR="${HOME}/.pi"
 mkdir -p "$HOST_PI_DIR/agent/sessions"
 mkdir -p "$HOST_PI_DIR/tmp"
 
-# Build list of environment variables to pass into bwrap
-# We capture standard shell environment variables + all API keys and PI configs
-BWRAP_ENV_ARGS=()
+# Host ~/.config/gh path for credentials
+HOST_GH_CONFIG="${HOME}/.config/gh"
+
+# Build list of environment variables to pass into sandbox
 PASS_VARS=(
   "PATH"
   "TERM"
@@ -142,6 +184,7 @@ PASS_VARS=(
   "LANG"
   "LC_ALL"
   "SHELL"
+  "TMPDIR"
   "GITHUB_TOKEN"
   "GH_TOKEN"
   "DEEPINFRA_API_KEY"
@@ -174,67 +217,248 @@ while IFS='=' read -r var_name _; do
   fi
 done < <(env)
 
-for v in "${PASS_VARS[@]}"; do
-  if [[ -n "${!v:-}" ]]; then
-    BWRAP_ENV_ARGS+=(--setenv "$v" "${!v}")
+# ------------------------------------------------------------------------------
+# Linux Bubblewrap Launcher
+# ------------------------------------------------------------------------------
+
+launch_linux() {
+  if ! command -v bwrap >/dev/null 2>&1; then
+    echo "Error: bubblewrap ('bwrap') command not found. Please install bubblewrap first." >&2
+    exit 1
   fi
-done
 
-# Assemble bwrap command
-BWRAP_CMD=(
-  bwrap
-  --die-with-parent
-  --unshare-user
-  --unshare-pid
-  --unshare-ipc
-  --unshare-uts
-  --share-net
-  --ro-bind / /
-  --dev /dev
-  --proc /proc
-  --tmpfs /tmp
-  --bind "$ABS_PROJECT_PATH" "$ABS_PROJECT_PATH"
-  --bind "$UV_CACHE_DIR" "$UV_CACHE_DIR"
-)
+  local bwrap_env_args=()
+  for v in "${PASS_VARS[@]}"; do
+    if [[ -n "${!v:-}" ]]; then
+      bwrap_env_args+=(--setenv "$v" "${!v}")
+    fi
+  done
 
-# Handle ~/.pi mounts:
-# Mount host ~/.pi as read-only base, but overlay ~/.pi/agent on a writable tmpfs
-# with copies of host packages/settings so extensions load while session state,
-# auth.json, locks, and cache can be written freely in sandbox memory.
-if [[ -d "$HOST_PI_DIR" ]]; then
-  BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR" "$HOST_PI_DIR")
-  BWRAP_CMD+=(--tmpfs "$HOST_PI_DIR/agent")
-  BWRAP_CMD+=(--tmpfs "$HOST_PI_DIR/tmp")
-  if [[ -d "$HOST_PI_DIR/agent/npm" ]]; then
-    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/npm" "$HOST_PI_DIR/agent/npm")
+  local bwrap_cmd=(
+    bwrap
+    --die-with-parent
+    --unshare-user
+    --unshare-pid
+    --unshare-ipc
+    --unshare-uts
+    --share-net
+    --ro-bind / /
+    --dev /dev
+    --proc /proc
+    --tmpfs /tmp
+    --bind "$ABS_PROJECT_PATH" "$ABS_PROJECT_PATH"
+    --bind "$UV_CACHE_DIR" "$UV_CACHE_DIR"
+  )
+
+  # Handle ~/.pi mounts:
+  # Mount host ~/.pi as read-only base, but overlay ~/.pi/agent on a writable tmpfs
+  # with copies of host packages/settings so extensions load while session state,
+  # auth.json, locks, and cache can be written freely in sandbox memory.
+  if [[ -d "$HOST_PI_DIR" ]]; then
+    bwrap_cmd+=(--ro-bind "$HOST_PI_DIR" "$HOST_PI_DIR")
+    bwrap_cmd+=(--tmpfs "$HOST_PI_DIR/agent")
+    bwrap_cmd+=(--tmpfs "$HOST_PI_DIR/tmp")
+    if [[ -d "$HOST_PI_DIR/agent/npm" ]]; then
+      bwrap_cmd+=(--ro-bind "$HOST_PI_DIR/agent/npm" "$HOST_PI_DIR/agent/npm")
+    fi
+    if [[ -f "$HOST_PI_DIR/agent/settings.json" ]]; then
+      bwrap_cmd+=(--ro-bind "$HOST_PI_DIR/agent/settings.json" "$HOST_PI_DIR/agent/settings.json")
+    fi
+    if [[ -f "$HOST_PI_DIR/agent/models.json" ]]; then
+      bwrap_cmd+=(--ro-bind "$HOST_PI_DIR/agent/models.json" "$HOST_PI_DIR/agent/models.json")
+    fi
+    if [[ -f "$HOST_PI_DIR/agent/AGENTS.md" ]]; then
+      bwrap_cmd+=(--ro-bind "$HOST_PI_DIR/agent/AGENTS.md" "$HOST_PI_DIR/agent/AGENTS.md")
+    fi
+    if [[ -f "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" ]]; then
+      bwrap_cmd+=(--ro-bind "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" "$HOST_PI_DIR/agent/APPEND_SYSTEM.md")
+    fi
   fi
-  if [[ -f "$HOST_PI_DIR/agent/settings.json" ]]; then
-    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/settings.json" "$HOST_PI_DIR/agent/settings.json")
+
+  # Handle ~/.config/gh if present on host (allows gh auth credentials to be read)
+  if [[ -d "$HOST_GH_CONFIG" ]]; then
+    bwrap_cmd+=(--ro-bind "$HOST_GH_CONFIG" "$HOST_GH_CONFIG")
   fi
-  if [[ -f "$HOST_PI_DIR/agent/models.json" ]]; then
-    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/models.json" "$HOST_PI_DIR/agent/models.json")
+
+  # Add environment variables
+  bwrap_cmd+=(${bwrap_env_args[@]+"${bwrap_env_args[@]}"})
+
+  # Set working directory to the project directory
+  bwrap_cmd+=(--chdir "$ABS_PROJECT_PATH")
+
+  # Execute pi with extra arguments
+  bwrap_cmd+=(pi ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+
+  exec "${bwrap_cmd[@]}"
+}
+
+# ------------------------------------------------------------------------------
+# macOS Seatbelt Launcher
+# ------------------------------------------------------------------------------
+
+generate_seatbelt_profile() {
+  local escaped_abs_proj="$1"
+  local escaped_real_proj="$2"
+  local escaped_uv_cache="$3"
+  local escaped_real_uv_cache="$4"
+  local escaped_pi_dir="$5"
+  local escaped_gh_config="$6"
+
+  cat <<EOF
+(version 1)
+(deny default)
+
+;; Process execution and signals
+(allow process-exec)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow mach-priv-task-port (target same-sandbox))
+
+;; System and runtime capabilities (Node.js, Python/UV, Git)
+(allow user-preference-read)
+(allow sysctl-read)
+(allow sysctl-write (sysctl-name "kern.tcsm_enable"))
+(allow mach-lookup)
+(allow ipc-posix-shm)
+(allow ipc-posix-sem)
+(allow iokit-open)
+(allow iokit-get-properties)
+(allow system-socket)
+(allow network*)
+(allow pseudo-tty)
+(allow file-ioctl)
+(allow file-fsctl)
+
+;; Read-only access across the entire filesystem
+(allow file-read*)
+(allow file-read-metadata)
+
+;; Device node access
+(allow file-write-data (literal "/dev/null"))
+(allow file-write-data (literal "/dev/zero"))
+(allow file-write-data (literal "/dev/dtracehelper"))
+(allow file-write* (literal "/dev/null"))
+(allow file-write* (literal "/dev/zero"))
+(allow file-write* (literal "/dev/tty"))
+(allow file-write* (literal "/dev/ptmx"))
+(allow file-write* (regex #"^/dev/ttys[0-9]+"))
+(allow file-write* (regex #"^/dev/tty[a-z0-9]+"))
+(allow file-write* (subpath "/dev/fd"))
+
+;; Temporary directories
+(allow file-write* (subpath "/tmp"))
+(allow file-write* (subpath "/private/tmp"))
+(allow file-write* (subpath "/var/tmp"))
+(allow file-write* (subpath "/private/var/tmp"))
+(allow file-write* (subpath "/var/folders"))
+(allow file-write* (subpath "/private/var/folders"))
+
+;; Writable project directory
+(allow file-write* (subpath "${escaped_abs_proj}"))
+(allow file-write* (subpath "${escaped_real_proj}"))
+
+;; Writable uv cache directory
+(allow file-write* (subpath "${escaped_uv_cache}"))
+(allow file-write* (subpath "${escaped_real_uv_cache}"))
+
+;; Pi agent runtime & session storage
+(allow file-write* (subpath "${escaped_pi_dir}/tmp"))
+(allow file-write* (subpath "${escaped_pi_dir}/agent"))
+
+;; Protect global configs, extensions, and host credentials from write/modification
+(deny file-write* (literal "${escaped_pi_dir}/agent/settings.json"))
+(deny file-write* (literal "${escaped_pi_dir}/agent/models.json"))
+(deny file-write* (literal "${escaped_pi_dir}/agent/AGENTS.md"))
+(deny file-write* (literal "${escaped_pi_dir}/agent/APPEND_SYSTEM.md"))
+(deny file-write* (subpath "${escaped_pi_dir}/agent/npm"))
+(deny file-write* (subpath "${escaped_gh_config}"))
+EOF
+}
+
+launch_macos() {
+  local sandbox_bin=""
+  if command -v sandbox-exec >/dev/null 2>&1; then
+    sandbox_bin="$(command -v sandbox-exec)"
+  elif [[ -x "/usr/bin/sandbox-exec" ]]; then
+    sandbox_bin="/usr/bin/sandbox-exec"
+  else
+    echo "Error: macOS Seatbelt ('sandbox-exec') command not found." >&2
+    exit 1
   fi
-  if [[ -f "$HOST_PI_DIR/agent/AGENTS.md" ]]; then
-    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/AGENTS.md" "$HOST_PI_DIR/agent/AGENTS.md")
+
+  local escaped_abs_proj
+  local escaped_real_proj
+  local escaped_uv_cache
+  local escaped_real_uv_cache
+  local escaped_pi_dir
+  local escaped_gh_config
+
+  escaped_abs_proj="$(escape_sbpl "$ABS_PROJECT_PATH")"
+  escaped_real_proj="$(escape_sbpl "$REAL_PROJECT_PATH")"
+  escaped_uv_cache="$(escape_sbpl "$UV_CACHE_DIR")"
+  escaped_real_uv_cache="$(escape_sbpl "$REAL_UV_CACHE_DIR")"
+  escaped_pi_dir="$(escape_sbpl "$HOST_PI_DIR")"
+  escaped_gh_config="$(escape_sbpl "$HOST_GH_CONFIG")"
+
+  local seatbelt_profile
+  seatbelt_profile="$(generate_seatbelt_profile \
+    "$escaped_abs_proj" \
+    "$escaped_real_proj" \
+    "$escaped_uv_cache" \
+    "$escaped_real_uv_cache" \
+    "$escaped_pi_dir" \
+    "$escaped_gh_config")"
+
+  # If custom TMPDIR is set, ensure it is also writable
+  if [[ -n "${TMPDIR:-}" ]]; then
+    local escaped_tmpdir
+    escaped_tmpdir="$(escape_sbpl "$TMPDIR")"
+    seatbelt_profile+=$'\n'"(allow file-write* (subpath \"${escaped_tmpdir}\"))"
+    if [[ -d "$TMPDIR" ]]; then
+      local real_tmpdir
+      real_tmpdir="$(cd "$TMPDIR" && pwd -P)"
+      local escaped_real_tmpdir
+      escaped_real_tmpdir="$(escape_sbpl "$real_tmpdir")"
+      seatbelt_profile+=$'\n'"(allow file-write* (subpath \"${escaped_real_tmpdir}\"))"
+    fi
   fi
-  if [[ -f "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" ]]; then
-    BWRAP_CMD+=(--ro-bind "$HOST_PI_DIR/agent/APPEND_SYSTEM.md" "$HOST_PI_DIR/agent/APPEND_SYSTEM.md")
-  fi
-fi
 
-# Handle ~/.config/gh if present on host (allows gh auth credentials to be read)
-HOST_GH_CONFIG="${HOME}/.config/gh"
-if [[ -d "$HOST_GH_CONFIG" ]]; then
-  BWRAP_CMD+=(--ro-bind "$HOST_GH_CONFIG" "$HOST_GH_CONFIG")
-fi
+  # Prepare environment variables array
+  local env_assignments=()
+  for v in "${PASS_VARS[@]}"; do
+    if [[ -n "${!v:-}" ]]; then
+      env_assignments+=("${v}=${!v}")
+    fi
+  done
 
-# Add environment variables
-BWRAP_CMD+=("${BWRAP_ENV_ARGS[@]}")
+  # Change directory to the target project
+  cd "$ABS_PROJECT_PATH"
 
-# Set working directory to the project directory
-BWRAP_CMD+=(--chdir "$ABS_PROJECT_PATH")
+  # Execute pi inside Seatbelt sandbox with clean environment
+  exec env -i ${env_assignments[@]+"${env_assignments[@]}"} "$sandbox_bin" -p "$seatbelt_profile" "$PI_BIN" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+}
 
-# Execute pi with extra arguments
-BWRAP_CMD+=(pi "${EXTRA_ARGS[@]}")
+# ------------------------------------------------------------------------------
+# Main Dispatcher
+# ------------------------------------------------------------------------------
 
-exec "${BWRAP_CMD[@]}"
+main() {
+  local os
+  os="$(detect_os)"
+
+  case "$os" in
+    macos)
+      launch_macos
+      ;;
+    linux)
+      launch_linux
+      ;;
+    *)
+      echo "Error: Unsupported operating system: $(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
